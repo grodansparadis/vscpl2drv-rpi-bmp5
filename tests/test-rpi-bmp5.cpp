@@ -184,7 +184,8 @@ static bool
 isFloat(const event_t *pe, int unit, double value, double rel = 0.001)
 {
   return (NULL != pe) && (VSCP_CLASS1_MEASUREMENT == pe->vscp_class) && (5 == pe->data.size()) &&
-         (0xA0 == (pe->data[0] & 0xE0)) && (unit == ((pe->data[0] >> 3) & 3)) && near(getFloat(&pe->data[1]), value, rel);
+         (0xA0 == (pe->data[0] & 0xE0)) && (unit == ((pe->data[0] >> 3) & 3)) &&
+         near(getFloat(&pe->data[1]), value, rel);
 }
 
 // The formula of the driver
@@ -192,6 +193,23 @@ static double
 altitude(double p, double p0)
 {
   return 44330.0 * (1.0 - pow(p / p0, 1.0 / 5.255));
+}
+
+// The value of a normalized integer (exponent byte, then a signed integer
+// MSB first)
+static double
+getNormalized(const uint8_t *p, size_t len)
+{
+  if (len < 3) {
+    return NAN;
+  }
+  int64_t n = static_cast<int8_t>(p[2]);
+  for (size_t i = 3; i < len; i++) {
+    n = n * 256 + p[i];
+  }
+  double v = static_cast<double>(n);
+  double f = pow(10.0, p[1] & 0x1F);
+  return (p[1] & 0x80) ? v / f : v * f;
 }
 
 int
@@ -251,7 +269,7 @@ main(int argc, char *argv[])
 
   // ---- Settings from vscp-python-sensor-bme680 ----
 
-  v  = firstReading(sim + ", \"temperature-correction\" : 2.3");
+  v = firstReading(sim + ", \"temperature-correction\" : 2.3");
   check(isFloat(find(v, VSCP_TYPE_MEASUREMENT_TEMPERATURE, 0), 1, 19.2, 0.0001), "Temperature correction 2.3: 19.2");
 
   v = firstReading(sim + ", \"height\" : 420");
@@ -264,8 +282,8 @@ main(int argc, char *argv[])
   check((NULL != pe) && near(getFloat(&pe->data[1]), altitude(96000, 102000), 0.0005),
         "Sea level pressure 102000 Pa, 96000 Pa measured: altitude " + std::to_string(altitude(96000, 102000)) + " m");
 
-  v = firstReading(sim + ", \"measurements\" : { \"temperature\" : { \"index\" : 7, \"guid-id\" : 258 }, "
-                         "\"altitude\" : false }");
+  v  = firstReading(sim + ", \"measurements\" : { \"temperature\" : { \"index\" : 7, \"guid-id\" : 258 }, "
+                          "\"altitude\" : false }");
   pe = find(v, VSCP_TYPE_MEASUREMENT_TEMPERATURE, 7);
   check((3 == v.size()) && (NULL != pe) && (1 == pe->guid[14]) && (2 == pe->guid[15]) &&
           (0 == memcmp(pe->guid, g_guid, 14)) && !find(v, VSCP_TYPE_MEASUREMENT_ALTITUDE, -1),
@@ -273,8 +291,8 @@ main(int argc, char *argv[])
   pe = find(v, VSCP_TYPE_MEASUREMENT_PRESSURE, 1);
   check((NULL != pe) && (0 == memcmp(pe->guid, g_guid, 16)), "... the others keep the driver's GUID");
 
-  v = firstReading("\"sensors\" : [ { \"device\" : \"simulate:21.5,101325\", \"index\" : 8, \"zone\" : 4, "
-                   "\"subzone\" : 5, \"height\" : 100 } ], \"vscp-class\" : 1060");
+  v  = firstReading("\"sensors\" : [ { \"device\" : \"simulate:21.5,101325\", \"index\" : 8, \"zone\" : 4, "
+                    "\"subzone\" : 5, \"height\" : 100 } ], \"vscp-class\" : 1060");
   pe = find(v, VSCP_TYPE_MEASUREMENT_PRESSURE, 10);
   check((4 == v.size()) && (NULL != pe) && (12 == pe->data.size()) && (4 == pe->data[1]) && (5 == pe->data[2]) &&
           (0 == pe->data[3]) && near(getDouble(&pe->data[4]), 101325 / pow(1 - 100 / 44330.0, 5.255), 0.00001),
@@ -283,7 +301,8 @@ main(int argc, char *argv[])
   // ---- Units, classes and codings ----
 
   v = firstReading(sim + ", \"temperature-unit\" : \"K\"");
-  check(isFloat(find(v, VSCP_TYPE_MEASUREMENT_TEMPERATURE, 0), 0, 294.65, 0.0001), "Temperature unit K: 294.65 K, unit 0");
+  check(isFloat(find(v, VSCP_TYPE_MEASUREMENT_TEMPERATURE, 0), 0, 294.65, 0.0001),
+        "Temperature unit K: 294.65 K, unit 0");
 
   v = firstReading(sim + ", \"temperature-unit\" : \"F\"");
   check(isFloat(find(v, VSCP_TYPE_MEASUREMENT_TEMPERATURE, 0), 2, 70.7, 0.0001), "Temperature unit F: 70.7 °F, unit 2");
@@ -325,6 +344,24 @@ main(int argc, char *argv[])
   pe = find(v, VSCP_TYPE_MEASUREMENT_TEMPERATURE, 0);
   check((NULL != pe) && (0x80 == (pe->data[0] & 0xE0)) && (pe->data.size() >= 3),
         "CLASS1.MEASUREMENT, normalized integer coding");
+
+  // Negative values (the VSCP library's coder handles positive values only)
+  {
+    const std::string cold = "\"sensors\" : [ { \"device\" : \"simulate:-12.25,101325\" } ]";
+    v                      = firstReading(cold + ", \"coding\" : \"normalized\"");
+    pe                     = find(v, VSCP_TYPE_MEASUREMENT_TEMPERATURE, 0);
+    check((NULL != pe) && (0x80 == (pe->data[0] & 0xE0)) &&
+            near(getNormalized(pe->data.data(), pe->data.size()), -12.25, 0.01),
+          "CLASS1.MEASUREMENT, normalized integer coding: -12.25 °C gives " +
+            (pe ? std::to_string(getNormalized(pe->data.data(), pe->data.size())) : std::string("-")));
+
+    v  = firstReading(cold + ", \"vscp-class\" : 65");
+    pe = find(v, VSCP_TYPE_MEASUREMENT_TEMPERATURE, 0);
+    check((NULL != pe) && (VSCP_CLASS1_MEASUREZONE == pe->vscp_class) && (pe->data.size() >= 6) &&
+            (pe->data.size() <= 8) && near(getNormalized(&pe->data[3], pe->data.size() - 3), -12.25, 0.01),
+          "CLASS1.MEASUREZONE: -12.25 °C gives " +
+            (pe ? std::to_string(getNormalized(&pe->data[3], pe->data.size() - 3)) : std::string("-")));
+  }
 
   // ---- Measurement settings ----
 
@@ -434,7 +471,8 @@ main(int argc, char *argv[])
       const event_t *t4 = find(v, VSCP_TYPE_MEASUREMENT_TEMPERATURE, 4);
       const event_t *p5 = find(v, VSCP_TYPE_MEASUREMENT_PRESSURE, 5);
       check((8 == v.size()) && (NULL != t0) && near(getDouble(&t0->data[4]), 20, 0.0001) && (NULL != t4) &&
-              near(getDouble(&t4->data[4]), 30, 0.0001) && (NULL != p5) && near(getDouble(&p5->data[4]), 95000, 0.00001),
+              near(getDouble(&t4->data[4]), 30, 0.0001) && (NULL != p5) &&
+              near(getDouble(&p5->data[4]), 95000, 0.00001),
             "Configured sensor keeps index 0, the BMP585 found gets index 4 (4 events each), nothing else");
       pClose(h);
     }
